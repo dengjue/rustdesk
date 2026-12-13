@@ -379,18 +379,42 @@ mod cpal_impl {
     fn get_device() -> ResultType<(Device, SupportedStreamConfig)> {
         let audio_input = super::get_audio_input();
         if !audio_input.is_empty() {
+            log::info!("Audio capture: using an explicitly selected input");
             return get_audio_input(&audio_input);
         }
-        if !is_screen_capture_kit_available() {
+        let available = is_screen_capture_kit_available();
+        log::info!("Audio capture: ScreenCaptureKit available={available}");
+        if !available {
             return get_audio_input("");
         }
-        let device = HOST_SCREEN_CAPTURE_KIT
-            .as_ref()?
-            .default_input_device()
-            .with_context(|| "Failed to get default input device for loopback")?;
+        let host = HOST_SCREEN_CAPTURE_KIT.as_ref().map_err(|e| {
+            log::error!("ScreenCaptureKit host initialization failed: {e}");
+            e
+        })?;
+        // CPAL's default_input_device() discards enumeration errors. Keep its
+        // selection intact and report a separate devices() query for diagnosis.
+        let device = host.default_input_device();
+        match host.devices() {
+            Ok(devices) => {
+                let names: Vec<_> = devices.map(|d| d.name()).collect();
+                log::info!("ScreenCaptureKit devices ({}): {names:?}", names.len());
+            }
+            Err(e) => log::error!("ScreenCaptureKit devices() failed: {e}"),
+        }
+        let device = device.with_context(|| {
+            log::error!("ScreenCaptureKit default_input_device() returned None");
+            "Failed to get default input device for loopback"
+        })?;
+        log::info!(
+            "ScreenCaptureKit default_input_device(): {:?}",
+            device.name()
+        );
         let format = device
             .default_input_config()
-            .map_err(|e| anyhow!(e))
+            .map_err(|e| {
+                log::error!("ScreenCaptureKit default_input_config() failed: {e}");
+                anyhow!(e)
+            })
             .with_context(|| "Failed to get input output format")?;
         log::info!("Default input format: {:?}", format);
         Ok((device, format))
@@ -516,7 +540,12 @@ mod cpal_impl {
             F64 => build_input_stream::<f64>(device, &config, output)?,
             f => bail!("unsupported audio format: {:?}", f),
         };
-        stream.play()?;
+        let started = stream.play();
+        #[cfg(feature = "screencapturekit")]
+        if let Err(e) = &started {
+            log::error!("Audio capture play() failed: {e}");
+        }
+        started?;
         #[cfg(target_os = "macos")]
         log::info!("Audio capture start call succeeded");
         Ok(ActiveCaptureStream {
@@ -606,7 +635,13 @@ mod cpal_impl {
             },
             err_fn,
             timeout,
-        )?;
+        );
+        #[cfg(feature = "screencapturekit")]
+        match &stream {
+            Ok(_) => log::info!("Audio capture build_input_stream() succeeded"),
+            Err(e) => log::error!("Audio capture build_input_stream() failed: {e}"),
+        }
+        let stream = stream?;
         Ok((stream, errors))
     }
 }
